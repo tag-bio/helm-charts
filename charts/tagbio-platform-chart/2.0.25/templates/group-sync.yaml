@@ -62,7 +62,8 @@ data:
     ks() {
       set -- -H 'x-tagbio-groups: admin' -H "x-tagbio-email: $ADMIN_EMAIL" "$@"
       # 2.0.25: kung-services gateway trust (tagbio.kungServices.gatewayToken)
-      [ -n "$KUNG_SERVICES_GATEWAY_TOKEN" ] && set -- -H "x-tagbio-gateway-token: $KUNG_SERVICES_GATEWAY_TOKEN" "$@"
+      # (sync.sh runs with set -u: never reference the variable bare - it is unset when the feature is off)
+      [ -n "${KUNG_SERVICES_GATEWAY_TOKEN:-}" ] && set -- -H "x-tagbio-gateway-token: ${KUNG_SERVICES_GATEWAY_TOKEN}" "$@"
       curl -fsS -m 30 "$@"
     }
     # LDIF value of a "name: v" / "name:: base64" line
@@ -171,7 +172,9 @@ spec:
           env:
             - {name: SITE, value: {{ $site | quote }}}
             - {name: KS, value: "http://kung-services:8001"}
-            - {name: KUNG_SERVICES_GATEWAY_TOKEN, valueFrom: {secretKeyRef: {name: kung-services-gateway-token, key: token, optional: true}}}
+            {{- if (($.Values.tagbio.kungServices | default dict).gatewayToken | default dict).enabled }}
+            - {name: KUNG_SERVICES_GATEWAY_TOKEN, valueFrom: {secretKeyRef: {name: kung-services-gateway-token, key: token}}}
+            {{- end }}
             - {name: ADMIN_EMAIL, value: {{ $.Values.tagbio.site.adminEmail | quote }}}
             - {name: INTERVAL, value: {{ .intervalSeconds | quote }}}
             - {name: DRY_RUN, value: {{ ternary "true" "false" (eq (toString .dryRun) "true") | quote }}}
