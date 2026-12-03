@@ -255,6 +255,8 @@ include "tagbio.auditEnv" (dict "ctx" . "emitter" "kung") */}}
   value: {{ printf "http://tagbio-audit.%s.svc.cluster.local:8000" .ctx.Values.tagbio.namespaces.app | quote }}
 - name: TAGBIO_AUDIT_TOKEN
   valueFrom: {secretKeyRef: {name: tagbio-audit-ingest-tokens, key: {{ .emitter | quote }}}}
+- name: TAGBIO_SITE
+  value: {{ .ctx.Values.tagbio.site.name | quote }}
 {{- with $a.conciergeClients }}
 - name: TAGBIO_AUDIT_CONCIERGE_CLIENTS
   value: {{ join "," . | quote }}
