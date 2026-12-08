@@ -1,0 +1,208 @@
+{{- /* 2.0.26: optional tagbio-audit (tag-bio/tagbio-audit): the audit trail + Usage tab data for every site.
+Off by default (renders nothing). Emitters (tagbio.audit.emitters, today tagbio-mcp) POST events to /ingest with
+their own bearer token; the service writes them to a disk spool first (PVC, so nothing acknowledged is lost
+when the database is down) and then to the site's database:
+  - postgres  (default for every site): the cloud's managed Postgres (RDS / Cloud SQL / Azure). Connection from
+              an existing Secret (database.existingSecret, key dsn); autoMigrate creates the schema once.
+  - sqlserver (UCSF): a database the DBA created from tagbio-audit's sql/sqlserver/v1.sql; the service never runs
+              DDL there. auth kerberos (a service account's password Secret + krb5.conf ConfigMap) or sql.
+Usage/audit reads are accepted only with kung's shared secret (Secret kung-services-gateway-token, see
+tagbio.kungServices.gatewayToken): without it reads answer 503. Ingest tokens: Secret tagbio-audit-ingest-tokens,
+one random token per emitter, generated once and kept; adding an emitter later keeps the existing tokens (2.0.28: and
+restarts the service, which reads them at start). 2.0.28: usageDomains -> AUDIT_USAGE_DOMAINS. */}}
+{{- $a := .Values.tagbio.audit | default dict }}
+{{- if $a.enabled }}
+{{- $ns := .Values.tagbio.namespaces.app }}
+{{- $db := $a.database | default dict }}
+{{- $dbType := $db.type | default "postgres" }}
+{{- $krb := $db.kerberos | default dict }}
+{{- $img := $a.image | default dict }}
+{{- $emitters := $a.emitters | default (list "tagbio-mcp") }}
+{{- $old := (lookup "v1" "Secret" $ns "tagbio-audit-ingest-tokens").data | default dict }}
+{{- $lines := list }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tagbio-audit-ingest-tokens
+  namespace: {{ $ns }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+{{- range $emitters }}
+{{- $tok := "" }}
+{{- if hasKey $old . }}
+{{- $tok = index $old . | b64dec }}
+{{- else }}
+{{- $tok = randAlphaNum 40 }}
+{{- end }}
+{{- $lines = append $lines (printf "%s=%s" . $tok) }}
+  {{ . }}: {{ $tok | b64enc | quote }}
+{{- end }}
+  tokens: {{ join "\n" $lines | b64enc | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tagbio-audit-spool
+  namespace: {{ $ns }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+{{- with ($a.spool | default dict).storageClass }}
+  storageClassName: {{ . | quote }}
+{{- end }}
+  resources:
+    requests:
+      storage: {{ ($a.spool | default dict).size | default "10Gi" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tagbio-audit
+  namespace: {{ $ns }}
+  labels:
+    deployment.tag.bio/name: tagbio-audit
+    firewall.tag.bio/role: not-protected
+spec:
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      deployment.tag.bio/name: tagbio-audit
+  # One writer per spool volume (ReadWriteOnce): the old pod stops before the new one mounts it.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        # 2.0.28: the service reads its token file once at start; a new emitter (new token) restarts it.
+        checksum/ingest-tokens: {{ join "\n" $lines | sha256sum }}
+{{- with (include "tagbio.podAnnotationsFor" (dict "Values" .Values "name" "tagbio-audit")) }}
+{{ . | indent 8 }}
+{{- end }}
+      labels:
+        deployment.tag.bio/name: tagbio-audit
+        firewall.tag.bio/role: not-protected
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      imagePullSecrets:
+        - name: tagbio-platform-registry-creds
+        - name: tagbio-cluster-registry-creds
+      containers:
+        - name: tagbio-audit
+          image: "{{ $img.repository | default "platform-registry.dev.tag.bio/tagbio-audit" }}:{{ $img.tag | default "branch-master" }}"
+          imagePullPolicy: {{ $img.pullPolicy | default "Always" }}
+          ports:
+            - {containerPort: 8000, name: http}
+          env:
+            - {name: AUDIT_SITE, value: {{ .Values.tagbio.site.name | quote }}}
+            - {name: AUDIT_TIME_ZONE, value: {{ $a.timeZone | default "America/Los_Angeles" | quote }}}
+            - {name: AUDIT_EXCLUDE_FROM_USAGE, value: {{ join "," ($a.excludeFromUsage | default list) | quote }}}
+            - {name: AUDIT_USAGE_DOMAINS, value: {{ join "," ($a.usageDomains | default list) | quote }}}
+            - {name: AUDIT_INGEST_TOKENS_FILE, value: /etc/tagbio-audit/ingest/tokens}
+            - {name: AUDIT_SPOOL_PATH, value: /var/lib/tagbio-audit/spool.sqlite}
+            - name: AUDIT_GATEWAY_TOKEN
+              valueFrom: {secretKeyRef: {name: kung-services-gateway-token, key: token, optional: true}}
+            - {name: AUDIT_DB_TYPE, value: {{ $dbType | quote }}}
+{{- with $db.schema }}
+            - {name: AUDIT_DB_SCHEMA, value: {{ . | quote }}}
+{{- end }}
+{{- with $db.host }}
+            - {name: AUDIT_DB_HOST, value: {{ . | quote }}}
+{{- end }}
+{{- with $db.port }}
+            - {name: AUDIT_DB_PORT, value: {{ . | quote }}}
+{{- end }}
+{{- with $db.name }}
+            - {name: AUDIT_DB_NAME, value: {{ . | quote }}}
+{{- end }}
+{{- with $db.user }}
+            - {name: AUDIT_DB_USER, value: {{ . | quote }}}
+{{- end }}
+{{- if eq $dbType "postgres" }}
+            - {name: AUDIT_DB_SSLMODE, value: {{ $db.sslmode | default "require" | quote }}}
+            - {name: AUDIT_DB_AUTO_MIGRATE, value: {{ ternary "true" "false" (eq (toString $db.autoMigrate) "true") | quote }}}
+{{- else }}
+            - {name: AUDIT_DB_AUTH, value: {{ $db.auth | default "sql" | quote }}}
+            - {name: AUDIT_DB_ENCRYPT, value: {{ ternary "false" "true" (eq (toString $db.encrypt) "false") | quote }}}
+            - {name: AUDIT_DB_TRUST_SERVER_CERTIFICATE, value: {{ ternary "true" "false" (eq (toString $db.trustServerCertificate) "true") | quote }}}
+{{- end }}
+{{- with $db.existingSecret }}
+{{- if eq $dbType "postgres" }}
+            - name: AUDIT_DB_DSN
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: {{ $db.dsnKey | default "dsn" | quote }}, optional: true}}
+{{- end }}
+            - name: AUDIT_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ . | quote }}, key: {{ $db.passwordKey | default "password" | quote }}, optional: true}}
+{{- end }}
+{{- if eq ($db.auth | default "sql") "kerberos" }}
+            - name: AUDIT_KRB5_PRINCIPAL
+              valueFrom: {secretKeyRef: {name: {{ required "tagbio.audit.database.kerberos.secretName is required" $krb.secretName | quote }}, key: {{ $krb.principalKey | default "principal" | quote }}}}
+            - {name: AUDIT_KRB5_PASSWORD_FILE, value: /etc/tagbio-audit/krb5-secret/password}
+            - {name: KRB5_CONFIG, value: /etc/tagbio-audit/krb5/krb5.conf}
+            - {name: KRB5CCNAME, value: "FILE:/tmp/krb5cc_tagbio_audit"}
+{{- end }}
+          readinessProbe:
+            # /healthz, not /readyz: the service must keep taking events into its spool while the database
+            # is down (/readyz reports the database; it would take the pod out of the Service).
+            httpGet: {path: /healthz, port: 8000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8000}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+{{ toYaml ($a.resources | default (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "memory" "1Gi"))) | indent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: spool, mountPath: /var/lib/tagbio-audit}
+            - {name: ingest-tokens, mountPath: /etc/tagbio-audit/ingest, readOnly: true}
+{{- if eq ($db.auth | default "sql") "kerberos" }}
+            - {name: krb5-secret, mountPath: /etc/tagbio-audit/krb5-secret, readOnly: true}
+            - {name: krb5, mountPath: /etc/tagbio-audit/krb5, readOnly: true}
+{{- end }}
+      volumes:
+        - {name: tmp, emptyDir: {sizeLimit: 256Mi}}
+        - name: spool
+          persistentVolumeClaim: {claimName: tagbio-audit-spool}
+        - name: ingest-tokens
+          secret: {secretName: tagbio-audit-ingest-tokens, items: [{key: tokens, path: tokens}]}
+{{- if eq ($db.auth | default "sql") "kerberos" }}
+        - name: krb5-secret
+          secret:
+            secretName: {{ $krb.secretName | quote }}
+            items: [{key: {{ $krb.passwordKey | default "password" | quote }}, path: password}]
+        - name: krb5
+          configMap:
+            name: {{ required "tagbio.audit.database.kerberos.krb5ConfigMap is required" $krb.krb5ConfigMap | quote }}
+            items: [{key: {{ $krb.krb5ConfigKey | default "krb5.conf" | quote }}, path: krb5.conf}]
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tagbio-audit
+  namespace: {{ $ns }}
+  labels:
+    deployment.tag.bio/name: tagbio-audit
+spec:
+  selector:
+    deployment.tag.bio/name: tagbio-audit
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}
+{{- end }}
